@@ -1,0 +1,29 @@
+{
+    "Enemy": {
+        "checkpoints": [
+            {
+                "steps": 472,
+                "file_path": "results\\enemy_clean\\Enemy\\Enemy-472.onnx",
+                "reward": 0.9769999980926514,
+                "creation_time": 1796589465.0957837,
+                "auxillary_file_paths": [
+                    "results\\enemy_clean\\Enemy\\Enemy-472.pt"
+                ]
+            }
+        ],
+        "final_checkpoint": {
+            "steps": 472,
+            "file_path": "results\\enemy_clean\\Enemy.onnx",
+            "reward": 0.9769999980926514,
+            "creation_time": 1796589465.0957837,
+            "auxillary_file_paths": [
+                "results\\enemy_clean\\Enemy\\Enemy-472.pt"
+            ]
+        }
+    },
+    "metadata": {
+        "stats_format_version": "0.3.0",
+        "mlagents_version": "1.1.0",
+        "torch_version": "2.8.0+cpu"
+    }
+}
