@@ -3,168 +3,232 @@ using Unity.MLAgents.Actuators;
 using Unity.MLAgents.Sensors;
 using UnityEngine;
 
+public enum RoundResult { EnemyWon, PlayerWon, Timeout }
+
 public class EnemyAgent : Agent
 {
     public Transform target;
     public float moveSpeed = 5f;
-    private Health myHealth;
     public GameObject projectilePrefab;
     public Transform firePoint;
-    public float fireRate = 1.5f;
+    [Tooltip("Odstęp między strzałami w sekundach")]
+    public float fireRate = 0.8f;
+    [Range(0f, 1f), Tooltip("0 = strzela w aktualną pozycję celu, 1 = pełne wyprzedzenie")]
+    public float leadFactor = 1f;
+    public float arenaLimit = 21f;
+
+    /// <summary>
+    /// Arena, w której walczy enemy (rodzic w hierarchii). W treningu jest ich wiele obok siebie,
+    /// dlatego wszystkie pozycje liczymy względem areny (localPosition). W PlayerArena enemy nie ma
+    /// rodzica, więc localPosition to zwykła pozycja w świecie.
+    /// </summary>
+    public Transform Arena => transform.parent;
+
+    /// <summary>Aktualna prędkość, potrzebna do liczenia wyprzedzenia strzałów.</summary>
+    public Vector3 Velocity { get; private set; }
+
+    private Health myHealth;
+    private Health targetHealth;
+    private PlayerStyleAnalyzer analyzer;
+    private GhostShooter ghost;
+    private Vector3 targetStartPosition;
+    private Quaternion targetStartRotation;
     private float fireTimer;
-    private bool canShoot;
+    private float projectileSpeed = 10f;
+    private Vector3 targetVelocity;
+    private Vector3 lastTargetPosition;
+    private bool canShoot = true;
+    private bool roundActive;
+
     public override void Initialize()
     {
-        canShoot = PlayerPrefs.GetInt("EnemyCanShoot", 1) == 1;
         myHealth = GetComponent<Health>();
+        if (myHealth != null) myHealth.Damaged += OnDamaged;
+        if (projectilePrefab != null && projectilePrefab.TryGetComponent(out EnemyProjectile p))
+            projectileSpeed = p.speed;
+        if (target == null) return;
+
+        targetHealth = target.GetComponent<Health>();
+        analyzer = target.GetComponent<PlayerStyleAnalyzer>();
+        ghost = target.GetComponent<GhostShooter>();
+        targetStartPosition = target.localPosition;
+        targetStartRotation = target.localRotation;
+        if (targetHealth != null) targetHealth.Damaged += OnTargetDamaged;
+
+        // Ustawienie z BotSettingsMenu dotyczy tylko walki z botem (TrainingArena).
+        if (target.GetComponent<TargetStyles>() != null)
+            canShoot = PlayerPrefs.GetInt("EnemyCanShoot", 1) == 1;
     }
+
+    void OnDestroy()
+    {
+        if (myHealth != null) myHealth.Damaged -= OnDamaged;
+        if (targetHealth != null) targetHealth.Damaged -= OnTargetDamaged;
+    }
+
+    void OnDamaged(float damage) => AddReward(-0.1f);
+    void OnTargetDamaged(float damage) => AddReward(0.1f);
+
     public override void OnEpisodeBegin()
     {
-        // Reset HP
-        if (myHealth != null)
-            myHealth.currentHealth = myHealth.maxHealth;
+        // Runda była w toku, a epizod zaczyna się od nowa: minął MaxStep.
+        if (roundActive) ReportRound(RoundResult.Timeout);
+        roundActive = true;
+
+        ClearProjectiles();
+        fireTimer = 0f;
+        Velocity = Vector3.zero;
+        if (myHealth != null) myHealth.ResetHealth();
 
         if (target == null)
         {
-            // Fallback, je�li nie ma targetu
             transform.localPosition = new Vector3(Random.Range(-8f, 8f), 1f, Random.Range(-8f, 8f));
             return;
         }
 
-        // Spawn w pewnej odleg�o�ci od Targetu
-        float minDistance = 8f;
-        float maxDistance = 14f;
-
-        Vector3 spawnPos = Vector3.zero;
-        int attempts = 0;
-
-        do
-        {
-            // Losowy kierunek
-            Vector2 randomCircle = Random.insideUnitCircle.normalized;
-            float distance = Random.Range(minDistance, maxDistance);
-
-            spawnPos = target.position + new Vector3(randomCircle.x, 0f, randomCircle.y) * distance;
-            spawnPos.y = 1f;
-
-            attempts++;
-        }
-        while (attempts < 30 && !IsPositionValid(spawnPos)); // opcjonalna walidacja
-
-        transform.position = spawnPos;
+        ResetTarget();
+        transform.localPosition = FindSpawnPosition();
+        LookAtTarget();
     }
 
-    // Opcjonalnie: sprawd�, czy pozycja jest w granicach areny
-    bool IsPositionValid(Vector3 pos)
+    void ResetTarget()
     {
-        float limit = 12f; // dostosuj do rozmiaru areny
-        return Mathf.Abs(pos.x) < limit && Mathf.Abs(pos.z) < limit;
+        if (targetHealth != null) targetHealth.ResetHealth();
+
+        // CharacterController nadpisuje pozycję, trzeba go wyłączyć na czas teleportu.
+        CharacterController controller = target.GetComponent<CharacterController>();
+        bool wasEnabled = controller != null && controller.enabled;
+        if (wasEnabled) controller.enabled = false;
+        target.SetLocalPositionAndRotation(targetStartPosition, targetStartRotation);
+        if (wasEnabled) controller.enabled = true;
+        lastTargetPosition = target.position;
+        targetVelocity = Vector3.zero;
+
+        if (ghost != null) ghost.BeginRound();
+        if (analyzer != null) analyzer.BeginRound();
     }
 
+    Vector3 FindSpawnPosition()
+    {
+        Vector3 pos = Vector3.zero;
+        for (int i = 0; i < 30; i++)
+        {
+            float angle = Random.Range(0f, 2f * Mathf.PI);
+            float distance = Random.Range(8f, 14f);
+            pos = target.localPosition + new Vector3(Mathf.Cos(angle), 0f, Mathf.Sin(angle)) * distance;
+            if (Mathf.Abs(pos.x) < arenaLimit && Mathf.Abs(pos.z) < arenaLimit) break;
+        }
+        pos.x = Mathf.Clamp(pos.x, -arenaLimit, arenaLimit);
+        pos.z = Mathf.Clamp(pos.z, -arenaLimit, arenaLimit);
+        pos.y = 1f;
+        return pos;
+    }
+
+    // Tylko pociski z tej areny: inne areny w tym czasie dalej walczą.
+    void ClearProjectiles()
+    {
+        for (int i = Projectile.Active.Count - 1; i >= 0; i--)
+            if (Projectile.Active[i].transform.parent == Arena) Projectile.Active[i].Despawn();
+        for (int i = EnemyProjectile.Active.Count - 1; i >= 0; i--)
+            if (EnemyProjectile.Active[i].transform.parent == Arena) EnemyProjectile.Active[i].Despawn();
+    }
+
+    // 19 wartości. Zmiana ich liczby unieważnia wszystkie wytrenowane modele.
     public override void CollectObservations(VectorSensor sensor)
     {
-        // Istniej�ce obserwacje (pozycja itd.)
         sensor.AddObservation(transform.localPosition);
         sensor.AddObservation(target != null ? target.localPosition : Vector3.zero);
         sensor.AddObservation(target != null ? target.localPosition - transform.localPosition : Vector3.zero);
         sensor.AddObservation(myHealth != null ? myHealth.GetHealthPercent() : 1f);
 
-        // Najbli�szy pocisk
-        GameObject[] projectiles = GameObject.FindGameObjectsWithTag("Projectile");
-        if (projectiles.Length > 0)
+        // Najbliższy pocisk przeciwnika (własne pociski nie są zagrożeniem)
+        Projectile closest = null;
+        float minDist = float.MaxValue;
+        foreach (Projectile p in Projectile.Active)
         {
-            // Znajd� najbli�szy
-            GameObject closest = projectiles[0];
-            float minDist = Vector3.Distance(transform.position, closest.transform.position);
-            foreach (var p in projectiles)
+            if (p.transform.parent != Arena) continue; // pocisk z innej areny
+            float d = (p.transform.position - transform.position).sqrMagnitude;
+            if (d < minDist)
             {
-                float d = Vector3.Distance(transform.position, p.transform.position);
-                if (d < minDist)
-                {
-                    minDist = d;
-                    closest = p;
-                }
+                minDist = d;
+                closest = p;
             }
-            sensor.AddObservation(closest.transform.localPosition);
-            sensor.AddObservation(closest.transform.localPosition - transform.localPosition);
         }
-        else
-        {
-            // Brak pocisk�w � zera
-            sensor.AddObservation(Vector3.zero);
-            sensor.AddObservation(Vector3.zero);
-        }
+        sensor.AddObservation(closest != null ? closest.transform.localPosition : Vector3.zero);
+        sensor.AddObservation(closest != null ? closest.transform.localPosition - transform.localPosition : Vector3.zero);
+        sensor.AddObservation(closest != null ? closest.transform.forward : Vector3.zero);
     }
 
     public override void OnActionReceived(ActionBuffers actions)
     {
-        float moveX = actions.ContinuousActions[0];
-        float moveZ = actions.ContinuousActions[1]; 
+        float dt = Time.fixedDeltaTime;
+        Vector3 before = transform.localPosition;
 
-        // Ruch
-        transform.localPosition += new Vector3(moveX, 0, moveZ) * moveSpeed * Time.deltaTime;
-
-        // --- Opcja 2: Ograniczenie pozycji ---
-        float limit = 24f;
-        Vector3 pos = transform.localPosition;
-        pos.x = Mathf.Clamp(pos.x, -limit, limit);
-        pos.z = Mathf.Clamp(pos.z, -limit, limit);
+        Vector3 pos = before + new Vector3(actions.ContinuousActions[0], 0f, actions.ContinuousActions[1]) * moveSpeed * dt;
+        pos.x = Mathf.Clamp(pos.x, -arenaLimit, arenaLimit);
+        pos.z = Mathf.Clamp(pos.z, -arenaLimit, arenaLimit);
         transform.localPosition = pos;
+        Velocity = (pos - before) / dt;
+        LookAtTarget();
+        TrackTargetVelocity(dt);
 
-        // --- Opcja 3: Kara za wyj�cie (opcjonalnie) ---
-        if (Mathf.Abs(transform.localPosition.x) > 24f || Mathf.Abs(transform.localPosition.z) > 24f)
-        {
-            SetReward(-1f);
-            EndRound();
-            return;
-        }
-
-        fireTimer += Time.deltaTime;
+        fireTimer += dt;
         if (fireTimer >= fireRate && target != null)
         {
             Shoot();
             fireTimer = 0f;
         }
 
+        // Mała kara za czas: opłaca się wygrać, a nie przeczekać rundę.
+        if (MaxStep > 0) AddReward(-0.5f / MaxStep);
         CheckHealth();
+    }
 
+    void TrackTargetVelocity(float dt)
+    {
+        if (target == null) return;
+        // Gracz rusza się w Update, więc prędkość między krokami fizyki skacze i trzeba ją wygładzić.
+        Vector3 current = Ballistics.Flat(target.position - lastTargetPosition) / dt;
+        targetVelocity = Vector3.Lerp(targetVelocity, current, 0.2f);
+        lastTargetPosition = target.position;
+    }
+
+    void LookAtTarget()
+    {
+        if (target == null) return;
+        Vector3 dir = Ballistics.Flat(target.position - transform.position);
+        if (dir.sqrMagnitude > 0.01f) transform.rotation = Quaternion.LookRotation(dir);
     }
 
     void Shoot()
     {
-        if (!canShoot) return;
-        if (projectilePrefab == null || firePoint == null || target == null) return;
+        if (!canShoot || projectilePrefab == null || firePoint == null) return;
 
-        Vector3 direction = (target.position - firePoint.position).normalized;
-        GameObject proj = Instantiate(projectilePrefab, firePoint.position, Quaternion.LookRotation(direction));
-        // Mo�esz da� pociskom inny tag, np. "EnemyProjectile"
+        Vector3 intercept = Ballistics.InterceptPoint(firePoint.position, target.position, targetVelocity, projectileSpeed);
+        Vector3 aim = Vector3.Lerp(target.position, intercept, leadFactor);
+        Vector3 direction = (aim - firePoint.position).normalized;
+        // Pocisk trafia do tej samej areny, żeby jego localPosition była liczona względem niej.
+        Instantiate(projectilePrefab, firePoint.position, Quaternion.LookRotation(direction), Arena);
     }
 
     void CheckHealth()
     {
         if (myHealth != null && myHealth.currentHealth <= 0)
-        {
-            SetReward(-1f);
-            EndRound();
-            return;
-        }
-
-        Health targetHealth = target != null ? target.GetComponent<Health>() : null;
-        if (targetHealth != null && targetHealth.currentHealth <= 0)
-        {
-            SetReward(1f);   // nagroda za zabicie targetu
-            EndRound();
-            return;
-        }
-        AddReward(0.001f);
+            EndRound(-1f, RoundResult.PlayerWon);
+        else if (targetHealth != null && targetHealth.currentHealth <= 0)
+            EndRound(1f, RoundResult.EnemyWon);
     }
 
-    void EndRound()
+    void EndRound(float reward, RoundResult result)
     {
-        PlayerStyleAnalyzer analyzer = FindObjectOfType<PlayerStyleAnalyzer>();
-        if (analyzer != null)
-            analyzer.OnRoundEnd();
-
+        AddReward(reward);
+        ReportRound(result);
         EndEpisode();
+    }
+
+    void ReportRound(RoundResult result)
+    {
+        roundActive = false;
+        if (analyzer != null) analyzer.OnRoundEnd(result);
     }
 }

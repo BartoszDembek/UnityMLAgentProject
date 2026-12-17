@@ -1,3 +1,4 @@
+using System;
 using UnityEngine;
 
 public class Health : MonoBehaviour
@@ -5,20 +6,23 @@ public class Health : MonoBehaviour
     public float maxHealth = 100f;
     public float currentHealth;
 
-    void Start()
+    /// <summary>Wywo≈Çywane po ka≈ºdym trafieniu, z liczbƒÖ zadanych obra≈ºe≈Ñ.</summary>
+    public event Action<float> Damaged;
+
+    void Awake()
+    {
+        ResetHealth();
+    }
+
+    public void ResetHealth()
     {
         currentHealth = maxHealth;
     }
 
     public void TakeDamage(float damage)
     {
-        currentHealth -= damage;
-        Debug.Log("Enemy otrzyma≥ obraøenia: " + damage + ", aktualne zdrowie: " + currentHealth);
-        if (currentHealth <= 0)
-        {
-            currentHealth = 0;
-            Debug.Log("Enemy zginπ≥");
-        }
+        currentHealth = Mathf.Max(0f, currentHealth - damage);
+        Damaged?.Invoke(damage);
     }
 
     public float GetHealthPercent()
